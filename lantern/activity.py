@@ -67,6 +67,8 @@ HOMELAB_BACKGROUND_UA_LIKE = (
     "COOLWSD%",           # Collabra Online keepalive (Nextcloud office)
     "%Crawler%",          # Nextcloud-Server-Crawler etc.
     "Go-http-client%",    # service-to-service polling
+    "connect-go%",         # Gitea Actions runner long-polling FetchTask every
+                           # ~2s, 24/7 (43k req/day) -- never a person (2026-11-29)
     "python-requests%",
     "Prometheus%",
     "Uptime-Kuma%",       # our own uptime monitor; public-URL probes arrive via
@@ -76,6 +78,18 @@ HOMELAB_BACKGROUND_UA_LIKE = (
 HOMELAB_SERVER_SIDE_IPS = {
     "10.0.50.83",   # qwerty — its own COOLWSD/crawler jobs originate here
     "172.18.0.1",   # docker bridge gateway (internal health/proxy hops)
+}
+
+# Whole vhosts that are never "someone using a hosted homelab service" no
+# matter what hits them -- found 2026-11-29: git.aaronjanovitch.com's Actions
+# CI runner (connect-go UA, excluded above) plus bot crawlers hitting it with
+# spoofed real-browser UAs (no "Crawler" substring to filter on) together blew
+# past the busy threshold nonstop, leaving an approved Deco reboot stuck
+# "waiting for idle" for over a week. A public git/CI server has nothing to do
+# with whether anyone is watching Jellyfin or syncing Nextcloud right now, so
+# exclude the whole host rather than chasing each new bot UA individually.
+HOMELAB_EXCLUDED_HOSTS = {
+    "git.aaronjanovitch.com",
 }
 
 # LANtern's own UI polls these every 5-30s. When the dashboard is left open in a
@@ -122,6 +136,13 @@ HOMELAB_BACKGROUND_PATH_LIKE = (
     # "a left-open tab isn't a person" shape as the other entries here.
     "%/apps/notifications/api/v2/notifications%",
     "%/apps/user_status/api/v1/heartbeat%",
+    # Jellyfin's web client keeps a /socket WebSocket open (session/now-playing
+    # sync) for as long as a browser tab is open, independent of whether
+    # anything is actually playing -- found 2026-11-29: ~350 req/hr from one
+    # idle tab. Real playback is still caught by HOMELAB_STREAMING_PATH_LIKE
+    # (the actual /videos|/Audio segment fetches), so dropping this from the
+    # real-request count can't hide genuine streaming.
+    "%/socket%",
 )
 
 # WebDAV/CalDAV/CardDAV sync + CORS preflight methods: automated metadata
@@ -261,6 +282,7 @@ def is_homelab_idle(conn: sqlite3.Connection, now: int | None = None) -> tuple[b
 
     ua_filter = " AND ".join("user_agent NOT LIKE ?" for _ in HOMELAB_BACKGROUND_UA_LIKE)
     ip_ph = ",".join("?" for _ in HOMELAB_SERVER_SIDE_IPS)
+    host_ph = ",".join("?" for _ in HOMELAB_EXCLUDED_HOSTS)
     # LANtern's own self-polling + other apps' dashboard/widget self-polling --
     # same "not a person using anything" reasoning, so one combined exclusion.
     path_exclusions = HOMELAB_SELF_PATH_LIKE + HOMELAB_BACKGROUND_PATH_LIKE
@@ -279,6 +301,7 @@ def is_homelab_idle(conn: sqlite3.Connection, now: int | None = None) -> tuple[b
           AND (status IS NULL OR status < 400)
           AND (user_agent IS NULL OR ({ua_filter}))
           AND (client_ip IS NULL OR client_ip NOT IN ({ip_ph}))
+          AND (host IS NULL OR host NOT IN ({host_ph}))
           AND (path IS NULL OR ({self_filter}))
           -- WebDAV/CalDAV sync + CORS preflights: metadata chatter, not usage.
           AND (method IS NULL OR method NOT IN ({method_ph}))
@@ -286,7 +309,7 @@ def is_homelab_idle(conn: sqlite3.Connection, now: int | None = None) -> tuple[b
     """
     params = [start, bucket_sec, *HOMELAB_STREAMING_PATH_LIKE, start, now,
               *HOMELAB_BACKGROUND_UA_LIKE, *sorted(HOMELAB_SERVER_SIDE_IPS),
-              *path_exclusions, *HOMELAB_SYNC_METHODS]
+              *sorted(HOMELAB_EXCLUDED_HOSTS), *path_exclusions, *HOMELAB_SYNC_METHODS]
     rows = conn.execute(sql, params).fetchall()
 
     windows = [{"real_reqs": 0, "streaming": 0} for _ in range(n_windows)]
