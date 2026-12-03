@@ -118,10 +118,14 @@ export default function Maintenance() {
       fetch("/api/reboot/status").then((r) => r.json()),
       fetch("/api/activity/idle").then((r) => r.json()),
     ]).then(([e, s, i]) => { setEvents(e); setStatus(s); setIdle(i) }).catch(() => {})
-    // oauth2-proxy tells us who's signed in (401 when nobody is).
+    // Who is signed in. oauth2-proxy answers this GET with 200 and a body of
+    // `{}` when nobody is -- not a 401 (SKIP_AUTH_ROUTES=GET=^/ means no GET is
+    // ever challenged), and `{}` is truthy, so we must test for a real identity
+    // field. Treating the object itself as proof rendered "signed in as signed
+    // in" and hid the sign-in prompt, making every 403 write look like a bug.
     fetch("/oauth2/userinfo")
       .then((r) => (r.ok ? r.json() : null))
-      .then((u) => setAuthUser(u ? (u.preferredUsername || u.user || u.email || "signed in") : null))
+      .then((u) => setAuthUser(u?.preferredUsername || u?.user || u?.email || null))
       .catch(() => setAuthUser(null))
   }, [])
 
