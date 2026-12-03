@@ -58,29 +58,65 @@ def ingest_jellyfin_playback(body: IngestBody, request: Request):
     """Idempotent by design, not by cursor: the push script resends a trailing
     window every run and relies on the UNIQUE(host, ts_unix, user_id, item_id)
     constraint here to make the overlap a no-op. A missed run or a restart on
-    either side just gets naturally re-covered on the next push."""
+    either side just gets naturally re-covered on the next push.
+
+    One exception to that no-op: a row whose play_duration has GROWN is
+    extended rather than ignored. Jellyfin's plugin advances PlayDuration while
+    an item is still playing, so the first push to catch a stream stores a
+    partial duration -- and a plain INSERT OR IGNORE froze it there forever,
+    leaving a 2-hour movie on record as however many minutes had elapsed when
+    it was first seen. lantern.activity reads [ts_unix, ts_unix + play_duration]
+    to decide whether someone is watching right now (the Deco-reboot gate
+    depends on it), so a frozen duration made a live stream look finished."""
     _check_ingest_auth(request)
     now = int(time.time())
     inserted = 0
+    extended = 0
     try:
         with get_db_rw() as db:
             for e in body.events:
-                cur = db.execute(
-                    """
-                    INSERT OR IGNORE INTO jellyfin_playback
-                        (ts_unix, user_id, username, item_id, item_type, item_name,
-                         playback_method, client_name, device_name, play_duration,
-                         host, ingested_unix)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (e.ts_unix, e.user_id, e.username, e.item_id, e.item_type,
-                     e.item_name, e.playback_method, e.client_name, e.device_name,
-                     e.play_duration, body.host, now),
-                )
-                inserted += cur.rowcount
+                # Only a non-NULL item_id can collide: SQLite treats NULLs as
+                # distinct in a UNIQUE constraint, so NULL-item rows always
+                # insert -- unchanged from the original behaviour.
+                existing = None
+                if e.item_id is not None:
+                    existing = db.execute(
+                        """
+                        SELECT id, COALESCE(play_duration, 0) AS dur
+                        FROM jellyfin_playback
+                        WHERE host = ? AND ts_unix = ? AND user_id = ? AND item_id = ?
+                        """,
+                        (body.host, e.ts_unix, e.user_id, e.item_id),
+                    ).fetchone()
+                if existing is None:
+                    cur = db.execute(
+                        """
+                        INSERT OR IGNORE INTO jellyfin_playback
+                            (ts_unix, user_id, username, item_id, item_type, item_name,
+                             playback_method, client_name, device_name, play_duration,
+                             host, ingested_unix)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (e.ts_unix, e.user_id, e.username, e.item_id, e.item_type,
+                         e.item_name, e.playback_method, e.client_name, e.device_name,
+                         e.play_duration, body.host, now),
+                    )
+                    inserted += cur.rowcount
+                elif (e.play_duration or 0) > existing["dur"]:
+                    db.execute(
+                        """
+                        UPDATE jellyfin_playback
+                           SET play_duration = ?, ingested_unix = ?
+                         WHERE id = ?
+                        """,
+                        (e.play_duration, now, existing["id"]),
+                    )
+                    extended += 1
     except sqlite3.OperationalError:
         raise HTTPException(503, "Jellyfin ingest subsystem still initializing")
-    return {"received": len(body.events), "inserted": inserted}
+    # "inserted" keeps its name and meaning (new rows only) -- qwerty's push
+    # script prints result["inserted"] and would KeyError on a rename.
+    return {"received": len(body.events), "inserted": inserted, "extended": extended}
 
 
 @router.get("/jellyfin/playback")

@@ -165,6 +165,24 @@ HOMELAB_STREAMING_PATH_LIKE = (
     "%getTranscodeDecision%", "%/stream%",
 )
 
+# The other half of the streaming signal: Jellyfin playback rows pushed from
+# qwerty (table jellyfin_playback). The path match above only sees what goes
+# THROUGH the reverse proxy, so a LAN client pointed straight at Jellyfin's own
+# address -- Kodi on the Firestick DirectPlaying from qwerty:8096 -- never
+# touches nginx and was invisible here. Found 2026-12-02: a live Kodi stream
+# reported streaming=0 while the Deco-reboot gate was weighing a power-cycle,
+# i.e. the one signal meant to protect a stream could not see it.
+#
+# A row covers [ts_unix, ts_unix + play_duration]. The grace extends that end
+# because a row's duration is only as fresh as the last push: qwerty's
+# jellyfin-lantern-report.timer fires every 15 min, so an in-progress stream's
+# stored duration trails reality by up to one interval, plus a little for timer
+# jitter and ingest lag. Deliberately BOUNDED -- once the grace lapses a
+# finished or abandoned stream stops holding the gate busy, the same reasoning
+# that removed the /Sessions/Playing heartbeat from the path list above.
+JELLYFIN_PUSH_INTERVAL_SEC = 15 * 60
+HOMELAB_JELLYFIN_GRACE_SEC = JELLYFIN_PUSH_INTERVAL_SEC + 5 * 60
+
 # --- Calibrated thresholds (2026-07-06) -------------------------------------
 MB = 1_000_000  # decimal MB; the ~4x dead-zone makes MB-vs-MiB immaterial
 
@@ -275,6 +293,11 @@ def is_homelab_idle(conn: sqlite3.Connection, now: int | None = None) -> tuple[b
     then a window is BUSY if anyone is streaming (a content-transfer request) or
     the real user-request count crosses the threshold.
 
+    Second signal: jellyfin_playback, for the streams nginx cannot see at all
+    (a LAN client talking straight to Jellyfin). Any playback overlapping a
+    window makes it BUSY, on the same "content transfer = a person is watching"
+    reasoning as the path match. See HOMELAB_JELLYFIN_GRACE_SEC.
+
     IDLE requires every window in the lookback to be non-busy.
     """
     now = int(time.time()) if now is None else now
@@ -312,7 +335,8 @@ def is_homelab_idle(conn: sqlite3.Connection, now: int | None = None) -> tuple[b
               *sorted(HOMELAB_EXCLUDED_HOSTS), *path_exclusions, *HOMELAB_SYNC_METHODS]
     rows = conn.execute(sql, params).fetchall()
 
-    windows = [{"real_reqs": 0, "streaming": 0} for _ in range(n_windows)]
+    windows = [{"real_reqs": 0, "streaming": 0, "jellyfin_streams": 0}
+               for _ in range(n_windows)]
     for row in rows:
         w = row["win"]
         if w < 0 or w >= n_windows:
@@ -320,8 +344,36 @@ def is_homelab_idle(conn: sqlite3.Connection, now: int | None = None) -> tuple[b
         windows[w]["real_reqs"] = int(row["reqs"] or 0)
         windows[w]["streaming"] = int(row["streaming"] or 0)
 
+    # Bucketed in Python, not SQL: one row can span several windows (a movie
+    # outlives a 30-min bucket), which a GROUP BY on the start timestamp cannot
+    # express. Only rows overlapping the lookback are fetched, so this is a
+    # handful of rows at most.
+    try:
+        jf_rows = conn.execute(
+            """
+            SELECT ts_unix, COALESCE(play_duration, 0) AS dur
+            FROM jellyfin_playback
+            WHERE ts_unix < ?
+              AND ts_unix + COALESCE(play_duration, 0) + ? >= ?
+            """,
+            (now, HOMELAB_JELLYFIN_GRACE_SEC, start),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        jf_rows = []  # table not provisioned yet
+    for row in jf_rows:
+        r_start = int(row["ts_unix"])
+        r_end = r_start + int(row["dur"]) + HOMELAB_JELLYFIN_GRACE_SEC
+        for i, w in enumerate(windows):
+            w_start = start + i * bucket_sec
+            if r_start < w_start + bucket_sec and r_end > w_start:
+                w["jellyfin_streams"] += 1
+
     def busy(w):
-        return w["streaming"] > 0 or w["real_reqs"] >= HOMELAB_REAL_REQS_PER_WINDOW
+        return (
+            w["streaming"] > 0
+            or w["jellyfin_streams"] > 0
+            or w["real_reqs"] >= HOMELAB_REAL_REQS_PER_WINDOW
+        )
 
     idle = not any(busy(w) for w in windows)
     evidence = _evidence(
@@ -329,6 +381,7 @@ def is_homelab_idle(conn: sqlite3.Connection, now: int | None = None) -> tuple[b
         thresholds={
             "real_reqs_per_window": HOMELAB_REAL_REQS_PER_WINDOW,
             "any_streaming_request": "busy",
+            "any_jellyfin_playback": "busy",
         },
     )
     return idle, evidence
