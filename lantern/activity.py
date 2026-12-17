@@ -90,6 +90,20 @@ HOMELAB_SERVER_SIDE_IPS = {
 # exclude the whole host rather than chasing each new bot UA individually.
 HOMELAB_EXCLUDED_HOSTS = {
     "git.aaronjanovitch.com",
+    # Homepage (home.home) is a DASHBOARD, so nothing arriving here is someone
+    # using a hosted service -- it is widgets describing other services. Added
+    # as a host rather than yet another path pattern because this is the third
+    # time its polling has pinned the homelab to "busy":
+    #   2026-09-29  /api/widgets/resources   cpu/disk/memory, ~6s
+    #   2026-12-17  /api/services/proxy?group=System&...   same three widgets,
+    #               now every ~2s: 5,227 requests in one hour, 99.98% of all
+    #               surviving traffic, one browser (10.0.50.189)
+    # The path moved and the old exclusion stopped matching, which is the
+    # failure mode of enumerating paths one at a time. The host does not move.
+    # Someone glancing at Homepage is not a person a reboot would interrupt;
+    # genuine use of the services it links to arrives on those services' own
+    # hosts and is still counted.
+    "home.home",
 }
 
 # LANtern's own UI polls these every 5-30s. When the dashboard is left open in a
@@ -143,6 +157,18 @@ HOMELAB_BACKGROUND_PATH_LIKE = (
     # (the actual /videos|/Audio segment fetches), so dropping this from the
     # real-request count can't hide genuine streaming.
     "%/socket%",
+    # Open WebUI / Janoworks (ai.home) is SvelteKit, whose client polls
+    # /_app/version.json to notice a new build. One open tab does it on a
+    # metronome regardless of whether anyone is typing -- measured 2026-12-17:
+    # 11,889 requests over 26.4 days, MEDIAN GAP 60s, longest gap 70 minutes
+    # across the whole period. Real use of the workflows arrives as chat
+    # completions on other paths, so this cannot hide anyone actually using it.
+    "/_app/version.json%",
+    # NOT excluded, recorded here so it is not "fixed" later by mistake:
+    # /rest/getScanStatus (Navidrome) looks like a poller at a glance -- 934
+    # requests in 26 days -- but its shape is the opposite of one: median gap
+    # 2s inside a burst, longest gap 46 HOURS. That is a person pressing "scan"
+    # and the UI following progress, and it should keep counting as real use.
 )
 
 # WebDAV/CalDAV/CardDAV sync + CORS preflight methods: automated metadata
