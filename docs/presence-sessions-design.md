@@ -195,6 +195,66 @@ exists for the ones we can label; the rest block attributed to nobody. Presence
 is about whether an interruption would be noticed, not about identity — the
 Now dashboard can show "unknown device" and that is a useful thing to see.
 
+## Three mechanisms, not one adapter per service
+
+Raised while building it: does every service need its own integration? No, and
+the answer splits along what each one is actually asked.
+
+| mechanism | covers | cost |
+|---|---|---|
+| **rich session adapter** | Jellyfin, Navidrome | ~50 lines each, pushed from the host that owns the service |
+| **proxy-derived session** | Nextcloud, Immich, audiobookshelf, calibre, linkwarden, anything behind nginx | none — `http_requests` already has host, client_ip and time |
+| **machine probe** | DVR recordings | one scan on qwerty |
+
+Only media services need a title, a position and artwork. For everything else
+"who is using this right now" is a name, a service and a timestamp — which the
+proxy log already carries, once identity is resolved through
+`devices.person_id` and the pollers are excluded. A new service behind nginx
+then appears automatically, with no integration at all.
+
+That reframes what is being replaced. **The request stream was never the wrong
+data source; counting it against a threshold was the wrong question.** A count
+cannot separate a poll from a person, but "which person touched which service
+in the last N minutes" is answered well by the same rows. So the thing this
+note sets out to replace returns as a *source* within it — and it is the same
+stream the Visitors analytics will read.
+
+## What implementation changed (2026-12-17)
+
+Shipped: `media_sessions` + `media_art`, `POST /api/ingest/media_sessions`,
+`GET /api/sessions/active`, `GET /api/media/art/{source}/{id}`, a loop pusher
+on qwerty, and the Status page that renders it.
+
+Four things the design did not anticipate:
+
+- **Artwork travels with the push.** The note assumed LANtern would fetch
+  posters; it has no Jellyfin credential and should not acquire one just to
+  show an image. qwerty already holds the token, so the bytes ride along on
+  first sighting of a title. Device icons likewise — Jellyfin ships 22 client
+  logos at `/web/assets/img/devices/` and serves them without auth, so the
+  household sees the same icons it knows from movies.home.
+- **Prefer a wide backdrop over the poster.** The card *is* the image, so a 2:3
+  poster letterboxes. An episode rarely has its own backdrop but its series
+  does, via `ParentBackdropItemId` — which is what makes Jellyfin's own cards
+  look the way they do.
+- **A push is authoritative for its source.** The original "absence does not
+  close a session" rule was too cautious. A failed read raises in the pusher
+  and never arrives, so absence in a push that *did* arrive is real. Without
+  this, any desync strands an open row until TTL — and a paused session's TTL
+  is 45 minutes, which is how a closed browser tab left a card up long after
+  Jellyfin reported zero sessions.
+- **Poll fast, send rarely.** Reading `/Sessions` over loopback is nearly free;
+  POSTing is not, since it crosses nginx, writes `http_requests` and upserts a
+  6 GB database. Polling every 2s but sending only on change, on a detected
+  seek, or as a 15s heartbeat — and never when nothing is playing — is both
+  more responsive and ~90% fewer requests than a 5s unconditional loop.
+
+And one the note did warn about and the build still nearly broke: the
+dashboard's own endpoints were being counted as homelab activity until
+`/api/ingest%`, `/api/sessions%` and `/api/media%` were excluded. The invariant
+was written down two hours before it was violated, which is an argument for
+checking invariants rather than trusting that writing them down is enough.
+
 ## Open questions
 
 - **Identity for non-Jellyfin services.** `http_requests` has no authenticated

@@ -124,6 +124,15 @@ HOMELAB_SELF_PATH_LIKE = (
     "/api/devices%", "/api/dns%", "/api/flows%",
     "/api/stats%", "/api/activity%", "/api/health%",
     "/api/security%", "/api/reboot%", "/api/jellyfin%",
+    # The presence-session machinery itself (2026-12-17). The pusher on qwerty
+    # writes to /api/ingest/, the Now dashboard polls /api/sessions/active, and
+    # it renders posters from /api/media/art/ -- all of which arrive here via
+    # nginx and would otherwise be counted as somebody using the homelab. A
+    # dashboard built to measure presence must not register as presence; this
+    # is the same self-polling exclusion as the rest of this tuple, and it was
+    # already measurable (39 requests in 30 minutes) before the push interval
+    # dropped to seconds.
+    "/api/ingest%", "/api/sessions%", "/api/media%",
 )
 
 # Other self-hosted apps' own dashboard/widget auto-refresh -- same "a left-open

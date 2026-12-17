@@ -14,7 +14,7 @@ import DomainDetail from "@/pages/DomainDetail"
 import IPDetail from "@/pages/IPDetail"
 
 const navItems = [
-  { to: "/", label: "Overview", exact: true },
+  { to: "/", label: "Status", exact: true },
   { to: "/devices", label: "Devices" },
   { to: "/people", label: "People" },
   { to: "/dns", label: "DNS" },

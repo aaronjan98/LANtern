@@ -6,7 +6,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Input } from "@/components/ui/input"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import {
-  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell,
+  BarChart, Bar, LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell,
 } from "recharts"
 
 interface DnsQuery {
@@ -26,6 +26,28 @@ interface Client {
   client_ip: string
   hostname: string | null
   queries: number
+}
+
+// Moved here from Overview (2026-12-17): three of its four cards and both of
+// its panels were DNS, which made it a smaller copy of this page. Overview is
+// becoming a present-tense "what is happening now" view instead.
+interface Stats {
+  dns_queries_today: number
+  top_domain_last_hour: { domain: string; cnt: number } | null
+}
+
+interface HistoryBucket {
+  bucket: number
+  queries: number
+}
+
+// Bucket width per range, so the chart stays readable instead of being 168
+// hourly points at one end and 12 at the other.
+const HISTORY_SHAPE: Record<string, { hours: number; bucket: number }> = {
+  "60":    { hours: 1,   bucket: 5 },
+  "360":   { hours: 6,   bucket: 15 },
+  "1440":  { hours: 24,  bucket: 60 },
+  "10080": { hours: 168, bucket: 360 },
 }
 
 interface Blocked {
@@ -65,6 +87,8 @@ export default function DNS() {
   const [minutes, setMinutes] = useState("60")
   const [qtype, setQtype] = useState("all")
   const [clientFilter, setClientFilter] = useState("")
+  const [stats, setStats] = useState<Stats | null>(null)
+  const [history, setHistory] = useState<HistoryBucket[]>([])
 
   const loadFeed = useCallback(() => {
     const params = new URLSearchParams({ limit: "100" })
@@ -85,11 +109,25 @@ export default function DNS() {
     fetch(`/api/dns/blocked?hours=${hours}`).then((r) => r.json()).then((d) => setBlocked(d.blocked || []))
   }, [minutes])
 
+  const loadStats = useCallback(() => {
+    fetch("/api/stats").then((r) => r.json()).then(setStats)
+  }, [])
+
+  // Follows the page's own range selector rather than being pinned to 24h, so
+  // the chart and the tables below it always describe the same window.
+  const loadHistory = useCallback(() => {
+    const shape = HISTORY_SHAPE[minutes] ?? HISTORY_SHAPE["1440"]
+    fetch(`/api/dns/history?hours=${shape.hours}&bucket_minutes=${shape.bucket}`)
+      .then((r) => r.json())
+      .then(setHistory)
+  }, [minutes])
+
   useEffect(() => {
-    loadFeed(); loadTop(); loadClients(); loadBlocked()
-    const id = setInterval(() => { loadFeed(); loadTop(); loadClients(); loadBlocked() }, 10000)
+    const all = () => { loadFeed(); loadTop(); loadClients(); loadBlocked(); loadStats(); loadHistory() }
+    all()
+    const id = setInterval(all, 10000)
     return () => clearInterval(id)
-  }, [loadFeed, loadTop, loadClients, loadBlocked])
+  }, [loadFeed, loadTop, loadClients, loadBlocked, loadStats, loadHistory])
 
   const filteredFeed = qtype === "all"
     ? feed
@@ -112,6 +150,62 @@ export default function DNS() {
           </Select>
         </div>
       </div>
+
+      <div className="grid grid-cols-2 gap-4">
+        <Card>
+          <CardHeader className="pb-1">
+            <CardTitle className="text-sm font-medium text-muted-foreground">Queries Today</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <p className="text-2xl font-bold">
+              {stats ? stats.dns_queries_today.toLocaleString() : "—"}
+            </p>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="pb-1">
+            <CardTitle className="text-sm font-medium text-muted-foreground">Top Domain (1h)</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <p className="text-2xl font-bold">
+              {stats?.top_domain_last_hour?.cnt.toLocaleString() ?? "—"}
+            </p>
+            <p className="text-xs text-muted-foreground mt-1 truncate">
+              {stats?.top_domain_last_hour?.domain}
+            </p>
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-sm font-medium">
+            Queries — {TIME_OPTIONS.find((o) => o.value === minutes)?.label.toLowerCase() ?? "last 24h"}
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          <ResponsiveContainer width="100%" height={160}>
+            <LineChart data={history}>
+              <XAxis
+                dataKey="bucket"
+                tickFormatter={(v) =>
+                  new Date(v * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+                }
+                tick={{ fontSize: 11, fill: "#71717a" }}
+                stroke="#3f3f46"
+              />
+              <YAxis tick={{ fontSize: 11, fill: "#71717a" }} stroke="#3f3f46" width={40} />
+              <Tooltip
+                labelFormatter={(v) => new Date(Number(v) * 1000).toLocaleString()}
+                contentStyle={{ background: "#18181b", border: "1px solid #3f3f46", borderRadius: "6px" }}
+                labelStyle={{ color: "#a1a1aa" }}
+                itemStyle={{ color: "#e4e4e7" }}
+              />
+              <Line type="monotone" dataKey="queries" stroke="#818cf8" dot={false} strokeWidth={2} />
+            </LineChart>
+          </ResponsiveContainer>
+        </CardContent>
+      </Card>
 
       <Tabs defaultValue="feed">
         <TabsList>

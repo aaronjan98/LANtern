@@ -4,7 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from api.db import DB_PATH
 from api.routes import (
     stats, devices, dns, flows, activity, security, internet, people, reboot,
-    jellyfin, domains, ip_intel,
+    jellyfin, domains, ip_intel, sessions,
 )
 
 app = FastAPI(title="LANtern API", version="0.1.0")
@@ -37,6 +37,7 @@ app.include_router(reboot.router, prefix="/api")
 app.include_router(jellyfin.router, prefix="/api")
 app.include_router(domains.router, prefix="/api")
 app.include_router(ip_intel.router, prefix="/api")
+app.include_router(sessions.router, prefix="/api")
 
 
 @app.get("/api/health")

@@ -379,6 +379,67 @@ CREATE TABLE IF NOT EXISTS jellyfin_playback (
 CREATE INDEX IF NOT EXISTS idx_jellyfin_playback_time ON jellyfin_playback(ts_unix);
 CREATE INDEX IF NOT EXISTS idx_jellyfin_playback_user_time ON jellyfin_playback(user_id, ts_unix);
 
+-- Live media sessions: who is using what, right now. The model and the
+-- reasoning behind it are in docs/presence-sessions-design.md; the short
+-- version is that counting HTTP requests at the proxy cannot tell a poll from
+-- a person, cannot see clients that reach Jellyfin directly on :8096, and
+-- cannot see a DVR recording at all -- which is the activity most expensive to
+-- interrupt.
+--
+-- Three rules this schema exists to enforce:
+--   * `active` is NOT stored. It is derived at read time from last_seen_unix
+--     against a per-source TTL, because a stored flag goes stale exactly when
+--     a writer dies -- which is when the maintenance gates must not believe
+--     "idle".
+--   * One open row per (host, source, identity), via the partial unique index
+--     below. A poll updates last_seen_unix; it does not append. Without this a
+--     2-second poll manufactures the same false-busy signal being removed.
+--   * kind is 'human' or 'machine' and both can block: a Deco reboot drops the
+--     WAN for ~113s and the DVR records IPTV over that WAN, so a reboot
+--     destroys a recording exactly as a container stop does. Each consumer
+--     declares which kinds block it rather than assuming.
+CREATE TABLE IF NOT EXISTS media_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,            -- jellyfin | navidrome | recording | ...
+    kind TEXT NOT NULL,              -- human | machine
+    identity TEXT NOT NULL,          -- source-native session key (stable while open)
+    person_id INTEGER,               -- -> people.id, resolved at ingest when known
+    username TEXT,                   -- source-native display name
+    subject TEXT,                    -- what: item / channel / file name
+    subject_id TEXT,                 -- source-native item id; also the artwork key
+    subject_kind TEXT,               -- Movie | Episode | TvChannel | Audio | recording
+    position_sec INTEGER,            -- NULL for live TV and recordings: no meaningful position
+    duration_sec INTEGER,            -- NULL when unbounded (live)
+    paused INTEGER NOT NULL DEFAULT 0,
+    started_unix INTEGER NOT NULL,
+    last_seen_unix INTEGER NOT NULL,
+    ended_unix INTEGER,              -- set only when a source reports a stop
+    detail TEXT,                     -- JSON: client, device, play method, ...
+    host TEXT NOT NULL,
+    updated_unix INTEGER NOT NULL
+);
+-- "Unique while open" expressed literally. A closed row is history and may
+-- repeat; an open one may not.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_media_sessions_open
+    ON media_sessions(host, source, identity) WHERE ended_unix IS NULL;
+CREATE INDEX IF NOT EXISTS idx_media_sessions_last_seen ON media_sessions(last_seen_unix);
+CREATE INDEX IF NOT EXISTS idx_media_sessions_started ON media_sessions(started_unix);
+
+-- Artwork, cached once per subject rather than proxied per render. A dashboard
+-- that re-requested posters from the media server on every paint would put
+-- load on the exact service the zero-impact constraint protects -- and would
+-- pollute the activity signal it is meant to measure. The bytes arrive with
+-- the push (qwerty holds the Jellyfin token; sweetpea has no business holding
+-- one just to fetch a poster), and only for a subject LANtern has not seen.
+CREATE TABLE IF NOT EXISTS media_art (
+    source TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    bytes BLOB NOT NULL,
+    fetched_unix INTEGER NOT NULL,
+    PRIMARY KEY (source, subject_id)
+);
+
 CREATE TABLE IF NOT EXISTS tailscale_peers (
     ts_ip TEXT PRIMARY KEY,          -- 100.x tailnet IP (stable device id)
     dns_name TEXT,                   -- MagicDNS short name, e.g. galaxy-zflip-aj (display)
