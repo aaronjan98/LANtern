@@ -27,6 +27,8 @@ import sqlite3
 import time
 from datetime import datetime
 
+from lantern.common import MEDIA_SESSION_PAUSED_GRACE_SEC, media_session_ttl
+
 DEFAULT_DB = "/var/lib/lantern/lantern.db"
 
 # --- Network identities -----------------------------------------------------
@@ -218,6 +220,22 @@ HOMELAB_STREAMING_PATH_LIKE = (
 JELLYFIN_PUSH_INTERVAL_SEC = 15 * 60
 HOMELAB_JELLYFIN_GRACE_SEC = JELLYFIN_PUSH_INTERVAL_SEC + 5 * 60
 
+# A third signal, and the one that actually protects a stream in progress:
+# media_sessions, qwerty's live pollers (docs/presence-sessions-design.md).
+# jellyfin_playback closes the "never touches nginx" gap above but only on a
+# 15-minute push cycle, which is itself a gap -- found 2026-12-18: an episode
+# that started at 18:15 had no jellyfin_playback row yet (next push 18:40)
+# when the 18:30 gate tick read streaming=0 and the SnapRAID sync ran mid-
+# episode. media_sessions is pushed within seconds of a session opening, so
+# it is the one signal with no meaningful blind window.
+#
+# It also covers what neither nginx nor jellyfin_playback can see at all: a
+# DVR recording is ffmpeg writing a local file, no HTTP request and no
+# Playback Reporting row either. Both kinds (human playback, machine
+# recording) block here -- a SnapRAID sync stops the Jellyfin container,
+# which kills an in-progress recording exactly as it interrupts a viewer, so
+# there is no "ignore machine work" reading of homelab-busy that is safe.
+
 # --- Calibrated thresholds (2026-07-06) -------------------------------------
 MB = 1_000_000  # decimal MB; the ~4x dead-zone makes MB-vs-MiB immaterial
 
@@ -333,6 +351,12 @@ def is_homelab_idle(conn: sqlite3.Connection, now: int | None = None) -> tuple[b
     window makes it BUSY, on the same "content transfer = a person is watching"
     reasoning as the path match. See HOMELAB_JELLYFIN_GRACE_SEC.
 
+    Third signal: media_sessions, qwerty's live session pushers. Closes the
+    15-minute blind window jellyfin_playback leaves, and is the only signal
+    that sees a DVR recording at all. active is derived here exactly as
+    api.routes.sessions does it -- no ended_unix and last_seen_unix within
+    media_session_ttl() -- never trusting a stored flag.
+
     IDLE requires every window in the lookback to be non-busy.
     """
     now = int(time.time()) if now is None else now
@@ -370,7 +394,7 @@ def is_homelab_idle(conn: sqlite3.Connection, now: int | None = None) -> tuple[b
               *sorted(HOMELAB_EXCLUDED_HOSTS), *path_exclusions, *HOMELAB_SYNC_METHODS]
     rows = conn.execute(sql, params).fetchall()
 
-    windows = [{"real_reqs": 0, "streaming": 0, "jellyfin_streams": 0}
+    windows = [{"real_reqs": 0, "streaming": 0, "jellyfin_streams": 0, "media_sessions": 0}
                for _ in range(n_windows)]
     for row in rows:
         w = row["win"]
@@ -403,10 +427,43 @@ def is_homelab_idle(conn: sqlite3.Connection, now: int | None = None) -> tuple[b
             if r_start < w_start + bucket_sec and r_end > w_start:
                 w["jellyfin_streams"] += 1
 
+    # media_sessions: same per-window overlap bucketing as jellyfin_playback
+    # above, but the span is derived at read time rather than stored --
+    # [started_unix, ended_unix] once a source reports a stop, otherwise
+    # [started_unix, last_seen_unix + ttl], the same "active" rule
+    # api.routes.sessions applies for the Now dashboard. A row this stale to
+    # already be outside every window is skipped by the WHERE clause, so a
+    # dead pusher's last row stops counting here exactly when its TTL lapses.
+    try:
+        ms_rows = conn.execute(
+            """
+            SELECT source, kind, paused, started_unix, last_seen_unix, ended_unix
+            FROM media_sessions
+            WHERE started_unix < ?
+              AND COALESCE(ended_unix, last_seen_unix + ?) >= ?
+            """,
+            # The +? bound only has to be no tighter than the loosest real TTL
+            # (a paused human session) -- the per-row media_session_ttl() call
+            # below does the precise cutoff. This is a prefilter, not the rule.
+            (now, MEDIA_SESSION_PAUSED_GRACE_SEC, start),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        ms_rows = []  # table not provisioned yet
+    for row in ms_rows:
+        ttl = media_session_ttl(row["source"], bool(row["paused"]))
+        r_start = int(row["started_unix"])
+        r_end = int(row["ended_unix"]) if row["ended_unix"] is not None else int(row["last_seen_unix"]) + ttl
+        r_end = min(r_end, now)
+        for i, w in enumerate(windows):
+            w_start = start + i * bucket_sec
+            if r_start < w_start + bucket_sec and r_end > w_start:
+                w["media_sessions"] += 1
+
     def busy(w):
         return (
             w["streaming"] > 0
             or w["jellyfin_streams"] > 0
+            or w["media_sessions"] > 0
             or w["real_reqs"] >= HOMELAB_REAL_REQS_PER_WINDOW
         )
 
@@ -417,6 +474,7 @@ def is_homelab_idle(conn: sqlite3.Connection, now: int | None = None) -> tuple[b
             "real_reqs_per_window": HOMELAB_REAL_REQS_PER_WINDOW,
             "any_streaming_request": "busy",
             "any_jellyfin_playback": "busy",
+            "any_media_session": "busy",
         },
     )
     return idle, evidence

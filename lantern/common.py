@@ -480,6 +480,28 @@ CREATE TABLE IF NOT EXISTS ip_intel (
 );
 """
 
+# Per-source TTL for deriving media_sessions.active at read time (see the
+# three rules in the schema comment above). Shared by the read API
+# (api.routes.sessions) and the idle oracle (lantern.activity) so the two can
+# never drift on what "active" means for the same row.
+MEDIA_SESSION_TTL_SEC = {
+    "jellyfin": 45,      # pushed every ~2-15s; several misses tolerated
+    "navidrome": 45,
+    "recording": 600,    # scanned every 5 min, not pushed -- coarse by nature
+}
+MEDIA_SESSION_DEFAULT_TTL_SEC = 300
+# A paused stream is a person who intends to come back, so it keeps blocking
+# -- but not forever, or pausing and switching the TV off holds the house
+# "busy" indefinitely. Resuming re-asserts within one poll, so being wrong
+# here is cheap and self-correcting. Never widens a machine session's TTL:
+# 'paused' is meaningless for a recording.
+MEDIA_SESSION_PAUSED_GRACE_SEC = 45 * 60
+
+
+def media_session_ttl(source: str, paused: bool = False) -> int:
+    ttl = MEDIA_SESSION_TTL_SEC.get(source, MEDIA_SESSION_DEFAULT_TTL_SEC)
+    return max(ttl, MEDIA_SESSION_PAUSED_GRACE_SEC) if paused else ttl
+
 
 def _migrate(conn):
     existing = {row[1] for row in conn.execute("PRAGMA table_info(devices)")}

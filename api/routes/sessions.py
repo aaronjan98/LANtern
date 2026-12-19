@@ -28,28 +28,11 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 
 from api.db import get_db, get_db_rw
+from lantern.common import media_session_ttl
 
 router = APIRouter()
 
 INGEST_TOKEN_ENV = "LANTERN_INGEST_TOKEN"
-
-# How long a session stays active after its last sighting, per source. Not one
-# global value: a polled source re-asserts every tick and can be held to a
-# short TTL, while a source discovered by scanning is only noticed as absent on
-# the next scan and needs the scan interval plus margin. Too short drops a live
-# session mid-show; too long is the "left-open tab" failure in a new costume.
-SOURCE_TTL_SEC = {
-    "jellyfin": 45,      # pushed every 5s; nine consecutive misses tolerated
-    "navidrome": 45,
-    "recording": 600,    # scanned, not pushed -- coarse by nature
-}
-DEFAULT_TTL_SEC = 300
-
-# A paused stream is a person who intends to come back, so it keeps blocking --
-# but not forever, or someone pausing and switching the TV off holds the house
-# "busy" indefinitely. Resuming re-asserts within one poll, so being wrong here
-# is cheap and self-correcting.
-PAUSED_GRACE_SEC = 45 * 60
 
 MAX_ART_BYTES = 2 * 1024 * 1024
 
@@ -102,10 +85,6 @@ def _check_ingest_auth(request: Request) -> None:
     expected = os.environ.get(INGEST_TOKEN_ENV)
     if not expected or request.headers.get("x-lantern-ingest-key") != expected:
         raise HTTPException(401, "Missing or invalid ingest key")
-
-
-def _ttl_for(source: str) -> int:
-    return SOURCE_TTL_SEC.get(source, DEFAULT_TTL_SEC)
 
 
 @router.post("/ingest/media_sessions")
@@ -218,9 +197,7 @@ def sessions_active(include_machine: bool = Query(default=True)):
     out = []
     for r in rows:
         age = now - r["last_seen_unix"]
-        ttl = _ttl_for(r["source"])
-        if r["paused"]:
-            ttl = max(ttl, PAUSED_GRACE_SEC)
+        ttl = media_session_ttl(r["source"], bool(r["paused"]))
         if age > ttl:
             continue
         if not include_machine and r["kind"] != "human":
