@@ -28,6 +28,22 @@ router = APIRouter()
 
 INGEST_TOKEN_ENV = "LANTERN_INGEST_TOKEN"
 
+# Upper bound on any single row's play_duration.
+#
+# Jellyfin's Playback Reporting plugin does not close a session when a client
+# vanishes without sending a stop event -- the iOS app backgrounding mid-episode
+# is enough -- and it keeps advancing PlayDuration until that user next does
+# something. A 22-minute episode was recorded at 79,999s (22.2h) this way. That
+# wrecks the watch-time totals, and because lantern.activity reads
+# [ts_unix, ts_unix + play_duration] it also makes the household look like it is
+# "watching" for the whole span, holding the Deco-reboot idle gate open.
+#
+# The bad value originates upstream in Jellyfin's own db, so this is a guard on
+# what LANtern will store, not a fix for the cause. Over-cap EXTENSIONS are
+# refused rather than clamped: a row keeps its last believable duration instead
+# of being pinned to the ceiling by every subsequent 3-day resend from qwerty.
+MAX_PLAY_DURATION_S = int(os.environ.get("LANTERN_MAX_PLAY_DURATION_S", 6 * 3600))
+
 
 class PlaybackEvent(BaseModel):
     ts_unix: int
@@ -72,6 +88,8 @@ def ingest_jellyfin_playback(body: IngestBody, request: Request):
     now = int(time.time())
     inserted = 0
     extended = 0
+    clamped = 0
+    refused = 0
     try:
         with get_db_rw() as db:
             for e in body.events:
@@ -89,6 +107,10 @@ def ingest_jellyfin_playback(body: IngestBody, request: Request):
                         (body.host, e.ts_unix, e.user_id, e.item_id),
                     ).fetchone()
                 if existing is None:
+                    dur = e.play_duration
+                    if dur is not None and dur > MAX_PLAY_DURATION_S:
+                        dur = MAX_PLAY_DURATION_S
+                        clamped += 1
                     cur = db.execute(
                         """
                         INSERT OR IGNORE INTO jellyfin_playback
@@ -99,10 +121,10 @@ def ingest_jellyfin_playback(body: IngestBody, request: Request):
                         """,
                         (e.ts_unix, e.user_id, e.username, e.item_id, e.item_type,
                          e.item_name, e.playback_method, e.client_name, e.device_name,
-                         e.play_duration, body.host, now),
+                         dur, body.host, now),
                     )
                     inserted += cur.rowcount
-                elif (e.play_duration or 0) > existing["dur"]:
+                elif existing["dur"] < (e.play_duration or 0) <= MAX_PLAY_DURATION_S:
                     db.execute(
                         """
                         UPDATE jellyfin_playback
@@ -112,11 +134,15 @@ def ingest_jellyfin_playback(body: IngestBody, request: Request):
                         (e.play_duration, now, existing["id"]),
                     )
                     extended += 1
+                elif (e.play_duration or 0) > MAX_PLAY_DURATION_S:
+                    # Stale-session value: leave the stored duration alone.
+                    refused += 1
     except sqlite3.OperationalError:
         raise HTTPException(503, "Jellyfin ingest subsystem still initializing")
     # "inserted" keeps its name and meaning (new rows only) -- qwerty's push
     # script prints result["inserted"] and would KeyError on a rename.
-    return {"received": len(body.events), "inserted": inserted, "extended": extended}
+    return {"received": len(body.events), "inserted": inserted, "extended": extended,
+            "clamped": clamped, "refused": refused}
 
 
 @router.get("/jellyfin/playback")
