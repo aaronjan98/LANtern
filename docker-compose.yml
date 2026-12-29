@@ -226,7 +226,13 @@ services:
       # socket directly. No userns-remap on this host (security-ingest already
       # runs as root to read adm-group-only host logs the same way), so the
       # container's root matches the host's and the socket's perms just work.
-      - /var/run/fail2ban/fail2ban.sock:/var/run/fail2ban/fail2ban.sock
+      # Both halves are /run, not /var/run: /var/run is a symlink to /run on
+      # the host AND in this image, and dockerd refuses to re-establish a bind
+      # mount whose destination traverses a symlink -- it fails with
+      # "mkdirat var/run/fail2ban: path escapes from parent". The original
+      # container was created fine and then could never be restarted again, nor
+      # even receive a docker cp, because both re-enter the mount namespace.
+      - /run/fail2ban/fail2ban.sock:/run/fail2ban/fail2ban.sock
     environment:
       - LANTERN_DB=/var/lib/lantern/lantern.db
       # Shared secret for POST /api/ingest/* (qwerty's jellyfin-lantern-report
